@@ -178,7 +178,7 @@ class Dumper:
                 continue
             total += len(rows)
             fn = f"data/{name}__{i}.csv"
-            if self.a.dry_run:
+            if self.a.dry_run or self.a.docs_only:
                 self.csv_rows.append({"file": fn, "rows": len(rows), "columns": hdr})
                 continue
             path = os.path.join(self.a.out, fn)
@@ -198,7 +198,7 @@ class Dumper:
         if not vals:
             return 0
         fn = f"data/{name}__form.csv"
-        if self.a.dry_run:
+        if self.a.dry_run or self.a.docs_only:
             self.csv_rows.append({"file": fn, "rows": len(vals), "columns": ["field", "value"]})
             return len(vals)
         path = os.path.join(self.a.out, fn)
@@ -400,10 +400,11 @@ class Dumper:
     # ---------- orchestration ----------
     def run(self):
         self.login()
-        if not self.a.docs_only:
-            for mod in MODULES:
-                self.dump_module(mod)
-            self.chains()
+        # module discovery + chains always run: they are the link harvest.
+        # CSV writes are gated inside save_tables/save_kv (--docs-only = harvest only).
+        for mod in MODULES:
+            self.dump_module(mod)
+        self.chains()
         if not self.a.data_only and not self.a.dry_run:
             self.download_docs()
         if self.a.dry_run:
