@@ -58,6 +58,14 @@ def strip_tags(s):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", s)).strip()
 
 
+def sha256_file(path, chunk=1024 * 1024):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(chunk), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
 class Client:
     """Cookie-keeping HTTP client with pacing + retry/backoff."""
 
@@ -135,8 +143,11 @@ def harvest_links(html, base):
     urls = set()
     for m in UPLOAD_RE[0].finditer(html):
         urls.add(m.group(1).rstrip('"'))
+    # relative links need the origin: strip the trailing "/public" safely
+    # (str.rstrip() would eat any of the letters p,u,b,l,i,c from the path)
+    root = base[:-len("/public")] if base.endswith("/public") else base
     for m in UPLOAD_RE[1].finditer(html):
-        urls.add(base.rstrip("/public") + m.group(1))
+        urls.add(root + m.group(1))
     return urls
 
 
@@ -183,7 +194,7 @@ class Dumper:
                 continue
             path = os.path.join(self.a.out, fn)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", newline="") as f:
+            with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 if hdr:
                     w.writerow(hdr)
@@ -203,7 +214,7 @@ class Dumper:
             return len(vals)
         path = os.path.join(self.a.out, fn)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", newline="") as f:
+        with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["field", "value"])
             w.writerows(sorted(vals.items()))
@@ -392,7 +403,7 @@ class Dumper:
         }
         path = os.path.join(self.a.out, "MANIFEST.json")
         os.makedirs(self.a.out, exist_ok=True)
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(m, f, indent=1)
         print(f"[manifest] {path}: {m['csv_files']} csv / {m['csv_rows']} rows, "
               f"{m['document_files']} docs / {m['document_bytes'] // 1048576}MB", flush=True)
@@ -457,10 +468,34 @@ def selftest():
     # sha256 known vector
     assert hashlib.sha256(b"abc").hexdigest() == (
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "sha256"
-    print("SELFTEST OK: tables/links/ids/kv/discovery/dedupe/sha256")
+    # sha256_file (resume path — was undefined, crashed re-runs with NameError)
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        fp = os.path.join(td, "probe.bin")
+        with open(fp, "wb") as f:
+            f.write(b"abc")
+        assert sha256_file(fp) == hashlib.sha256(b"abc").hexdigest(), "sha256_file"
+        # UTF-8 CSV write must work regardless of OS locale (Linux C/POSIX)
+        args = type("A", (), {"out": td, "dry_run": False, "docs_only": False,
+                              "base": "https://x/public", "pace": 0, "retries": 1})()
+        d = Dumper(args)
+        html = ("<table><thead><tr><th>NAMA</th></tr></thead><tbody>"
+                "<tr><td>Pemeliharaan — Gedung “A” °C café</td></tr></tbody></table>")
+        assert d.save_tables("locale_probe", html) == 1, "save_tables"
+        raw = open(os.path.join(td, "data", "locale_probe__0.csv"), "rb").read()
+        assert "café".encode("utf-8") in raw and "—".encode("utf-8") in raw, "utf-8 bytes on disk"
+        assert d.doc_rows == [] or isinstance(d.doc_rows, list)
+    print("SELFTEST OK: tables/links/ids/kv/discovery/dedupe/sha256/sha256_file/utf8-csv")
 
 
 def main():
+    # Linux servers often run with C/POSIX locale (ASCII stdout/files).
+    # Force UTF-8 everywhere so dumps and logs never crash on non-ASCII data.
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="Sistem Pedati V.3.0 end-to-end dumper (authorized use)")
     ap.add_argument("--base", help="e.g. https://host/public")
     ap.add_argument("--user")

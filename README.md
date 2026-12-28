@@ -6,6 +6,32 @@ deployment — the `pedati.*.kemenag.net` planning-billing systems).
 Authorized security assessments only. The operator supplies explicit credentials
 and an explicit target; the tool refuses to run without them.
 
+Works on **Linux and macOS**, Python **3.8+**, standard library only (no pip install).
+
+## Quick start (Linux)
+
+```bash
+git clone https://github.com/Extix770/pedati-dumper.git
+cd pedati-dumper
+
+# 1) offline self-check (no network, no files written)
+python3 pedati_dumper.py --selftest
+
+# 2) plan only — discovers endpoints + document URLs, writes nothing
+python3 pedati_dumper.py \
+  --base https://pedati.example.kemenag.net/public \
+  --user USER --password 'PASS' --tahun 2026 \
+  --out ./pedati-loot --dry-run
+
+# 3) full dump (data CSVs + all documents + MANIFEST.json)
+python3 pedati_dumper.py \
+  --base https://pedati.example.kemenag.net/public \
+  --user USER --password 'PASS' --tahun 2026 \
+  --out ./pedati-loot
+```
+
+If `python3` is missing: `sudo apt install python3` (Debian/Ubuntu) — nothing else is needed.
+
 ## What it does
 
 | Phase | Coverage |
