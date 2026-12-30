@@ -1,0 +1,26 @@
+# ---------------------------------------------------------------------------
+# config.sh.example - copy to config.sh to change the target without editing
+# dump.sh:
+#
+#     cp config.sh.example config.sh
+#     ./dump.sh
+#
+# Any variable you leave out keeps the built-in default from dump.sh.
+# Values exported in the environment still win over this file:
+#
+#     PEDATI_OUT=/tmp/x ./dump.sh
+# ---------------------------------------------------------------------------
+PEDATI_BASE="https://pedati.example.kemenag.net/public"
+PEDATI_USER="admin"
+PEDATI_PASSWORD="changeme"
+PEDATI_TAHUN="2026"
+
+# where CSVs, documents/ and MANIFEST.json are written
+PEDATI_OUT="./pedati-loot"
+
+# seconds between requests (raise this if the server starts dropping you)
+PEDATI_PACE="0.5"
+PEDATI_RETRIES="4"
+
+# set to 0 to skip the ~1s offline self-check before each run
+PEDATI_SELFTEST="1"

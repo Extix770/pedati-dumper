@@ -24,8 +24,9 @@ Usage:
 Offline verification:
   python3 pedati_dumper.py --selftest
 """
-import argparse, csv, hashlib, http.cookiejar, json, os, re, sys, time
-import urllib.parse, urllib.request
+import argparse, csv, hashlib, http.client, http.cookiejar, json, os, random
+import re, ssl, sys, time
+import urllib.error, urllib.parse, urllib.request
 
 MODULES = [
     "arsip-data", "arsip-master", "bensin-harga", "bensin-spbu",
@@ -66,35 +67,78 @@ def sha256_file(path, chunk=1024 * 1024):
     return h.hexdigest()
 
 
-class Client:
-    """Cookie-keeping HTTP client with pacing + retry/backoff."""
+class TransportError(Exception):
+    """Network-level failure that survived every retry.
 
-    def __init__(self, pace=0.5, retries=4, timeout=45):
+    Raised instead of the raw socket exception so callers can skip the
+    affected item and keep going instead of dying with a traceback that
+    ends inside http.client._send_output -> send().
+    """
+
+    def __init__(self, url, attempts, last):
+        self.url, self.attempts, self.last = url, attempts, last
+        super().__init__(
+            f"{type(last).__name__} after {attempts} attempt(s): {last} [{url}]")
+
+
+# Failures caused by the socket / TLS / framing layer rather than by our code.
+#   http.client.RemoteDisconnected -> ConnectionResetError (dropped connection)
+#   http.client.IncompleteRead     -> HTTPException (truncated chunked body)
+#   BrokenPipeError                -> ConnectionError  (peer reset mid-send)
+#   ssl handshake timeout          -> TimeoutError / ssl.SSLError
+# so this tuple covers dropped, reset, truncated, chunked-framing and
+# TLS-interruption errors — the exact class of failure reported.
+RETRYABLE = (
+    http.client.HTTPException,
+    ConnectionError,
+    TimeoutError,
+    ssl.SSLError,
+    OSError,
+)
+
+
+class Client:
+    """Cookie-keeping HTTP client with pacing + exponential-backoff retry."""
+
+    def __init__(self, pace=0.5, retries=4, timeout=45, backoff=1.0, cap=30.0):
         self.pace, self.retries, self.timeout = pace, retries, timeout
+        self.backoff, self.cap = backoff, cap
         self.cj = http.cookiejar.CookieJar()
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
         self.ua = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-        self.requests = 0
+        self.requests = 0        # successful responses
+        self.retries_made = 0    # transport-level retries consumed
+
+    def _backoff(self, attempt):
+        """Exponential backoff with jitter, capped at self.cap seconds."""
+        base = min(self.cap, self.backoff * (2 ** attempt))
+        return base + random.uniform(0.0, base * 0.25)
 
     def request(self, url, data=None, raw=False):
         body = urllib.parse.urlencode(data).encode() if isinstance(data, dict) else data
         last = None
-        for attempt in range(self.retries):
+        attempts = max(1, self.retries)
+        for attempt in range(attempts):
             try:
                 r = urllib.request.Request(
                     url, data=body, method="POST" if body is not None else "GET",
                     headers={"User-Agent": self.ua, "X-Requested-With": "XMLHttpRequest",
                              "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
                 with self.op.open(r, timeout=self.timeout) as resp:
+                    # read() inside the try: a body truncated mid-chunk raises
+                    # http.client.IncompleteRead and must be retried too.
                     payload = resp.read()
                 self.requests += 1
-                time.sleep(self.pace)
+                if self.pace > 0:
+                    time.sleep(self.pace)
                 return payload if raw else payload.decode("utf-8", "ignore")
-            except Exception as e:
+            except RETRYABLE as e:
                 last = e
-                time.sleep(2 * (attempt + 1))
-        raise last
+                self.retries_made += 1
+                if attempt + 1 < attempts:
+                    time.sleep(self._backoff(attempt))
+        raise TransportError(url, attempts, last)
 
     def post(self, base, path, params):
         return self.request(base + path, data=params)
@@ -160,12 +204,16 @@ class Dumper:
         self.links = set()           # unique upload URLs
         self.csv_rows = []           # manifest csv entries
         self.doc_rows = []           # manifest doc entries
+        self.failed = []             # endpoints that exhausted retries
         self.level = None
 
     # ---------- phase 1: auth ----------
     def login(self):
-        html = self.c.post(self.base, "/ceklogin", {
-            "username": self.a.user, "password": self.a.pw, "tahun": self.a.tahun})
+        try:
+            html = self.c.post(self.base, "/ceklogin", {
+                "username": self.a.user, "password": self.a.pw, "tahun": self.a.tahun})
+        except TransportError as e:
+            sys.exit(f"[auth] transport failure, giving up: {e}")
         info = json.loads(html) if html.strip().startswith("{") else {}
         if info.get("status") != "sukses":
             sys.exit(f"[auth] FAILED: {html[:200]}")
@@ -178,7 +226,13 @@ class Dumper:
         if key in self.seen_reqs:
             return None
         self.seen_reqs.add(key)
-        html = self.c.post(self.base, path, params)
+        try:
+            html = self.c.post(self.base, path, params)
+        except TransportError as e:
+            # skip this endpoint instead of aborting the whole run
+            self.failed.append(path)
+            print(f"[warn] {path}: {e}", flush=True)
+            return None
         self.links |= harvest_links(html, self.base)
         return html
 
@@ -225,7 +279,11 @@ class Dumper:
     # ---------- phase 2a: module discovery ----------
     def module_sources(self, mod):
         """page html + page-specific js texts for a module."""
-        page = self.c.get(f"{self.base}/admin/{mod}")
+        try:
+            page = self.c.get(f"{self.base}/admin/{mod}")
+        except TransportError as e:
+            print(f"[warn] {mod}: {e}", flush=True)
+            return []
         self.links |= harvest_links(page, self.base)
         texts = [page]
         for src in JS_SRC_RE.findall(page):
@@ -382,16 +440,22 @@ class Dumper:
             if i % 100 == 0:
                 print(f"[docs] {i}/{len(urls)} ok={ok} skip={skip} fail={fail} "
                       f"bad={bad} {total_bytes // 1048576}MB", flush=True)
+                # snapshot progress so an interrupted run keeps its record
+                self.manifest(f" (docs {i}/{len(urls)} checkpoint)")
         print(f"[docs] done ok={ok} skip={skip} fail={fail} blocked={bad} "
               f"{total_bytes // 1048576}MB", flush=True)
 
     # ---------- phase 4: manifest ----------
-    def manifest(self):
+    def manifest(self, note=""):
+        """Write MANIFEST.json. Called incrementally so an interrupted run
+        still leaves a complete record of everything already harvested."""
         m = {
             "target": self.base,
             "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "level": self.level,
             "http_requests": self.c.requests,
+            "http_retries": getattr(self.c, "retries_made", 0),
+            "failed_endpoints": self.failed,
             "unique_endpoints": len(self.seen_reqs),
             "csv_files": len(self.csv_rows),
             "csv_rows": sum(r["rows"] for r in self.csv_rows),
@@ -403,9 +467,11 @@ class Dumper:
         }
         path = os.path.join(self.a.out, "MANIFEST.json")
         os.makedirs(self.a.out, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        tmp = path + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(m, f, indent=1)
-        print(f"[manifest] {path}: {m['csv_files']} csv / {m['csv_rows']} rows, "
+        os.replace(tmp, path)          # atomic: never a half-written manifest
+        print(f"[manifest] {path}{note}: {m['csv_files']} csv / {m['csv_rows']} rows, "
               f"{m['document_files']} docs / {m['document_bytes'] // 1048576}MB", flush=True)
 
     # ---------- orchestration ----------
@@ -416,6 +482,10 @@ class Dumper:
         for mod in MODULES:
             self.dump_module(mod)
         self.chains()
+        # snapshot before the long document phase: a crash in docs must not
+        # lose the record of everything already harvested.
+        if not self.a.dry_run:
+            self.manifest(" (data phase complete)")
         if not self.a.data_only and not self.a.dry_run:
             self.download_docs()
         if self.a.dry_run:
@@ -485,7 +555,181 @@ def selftest():
         raw = open(os.path.join(td, "data", "locale_probe__0.csv"), "rb").read()
         assert "café".encode("utf-8") in raw and "—".encode("utf-8") in raw, "utf-8 bytes on disk"
         assert d.doc_rows == [] or isinstance(d.doc_rows, list)
-    print("SELFTEST OK: tables/links/ids/kv/discovery/dedupe/sha256/sha256_file/utf8-csv")
+    # --- transport retry -------------------------------------------------
+    # Reproduce the reported failure class on localhost: a server that drops
+    # the connection mid-request. The client must recover from transient drops
+    # and must surface a typed TransportError (not a raw http.client traceback)
+    # when the endpoint is permanently dead.
+    import socket, threading, http.server, tempfile as _tf
+
+    class DropHandler(http.server.BaseHTTPRequestHandler):
+        flaky_hits = {"n": 0}
+
+        def log_message(self, *a):
+            pass
+
+        def _drop(self):
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.connection.close()
+            self.close_connection = True
+
+        def _reply(self):
+            body = b"OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/dead":
+                self._drop()
+                return
+            if self.path == "/flaky":
+                DropHandler.flaky_hits["n"] += 1
+                if DropHandler.flaky_hits["n"] <= 2:
+                    self._drop()
+                    return
+            self._reply()
+
+        do_POST = do_GET
+
+    class QuietServer(http.server.ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            pass                      # expected drops, don't spam stderr
+
+    srv = QuietServer(("127.0.0.1", 0), DropHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    root = "http://127.0.0.1:%d" % srv.server_address[1]
+
+    # 1) transient drops are retried until success
+    cli = Client(pace=0, retries=5, timeout=5, backoff=0.01, cap=0.05)
+    got = cli.get(root + "/flaky")
+    assert got == "OK", f"flaky recovery got {got!r}"
+    assert cli.retries_made >= 2, f"expected >=2 retries, got {cli.retries_made}"
+
+    # 2) permanent failure raises TransportError carrying the socket error
+    raised = None
+    try:
+        cli.get(root + "/dead")
+    except TransportError as e:
+        raised = e
+    except Exception as e:
+        raise AssertionError(f"expected TransportError, got {type(e).__name__}: {e}")
+    assert raised is not None, "dead endpoint must raise TransportError"
+    assert raised.attempts == 5, f"attempts={raised.attempts}"
+    assert isinstance(raised.last, (ConnectionError, http.client.HTTPException,
+                                    OSError)), type(raised.last).__name__
+    assert "after 5 attempt(s)" in str(raised), str(raised)
+
+    # 2b) every reported failure class must be retryable:
+    #     dropped/reset/broken-pipe, TLS interruption, truncated chunked body
+    for exc in (BrokenPipeError(32, "Broken pipe"),
+                ConnectionResetError(104, "Connection reset by peer"),
+                ConnectionRefusedError(111, "Connection refused"),
+                TimeoutError("timed out"), ssl.SSLError(-1, "handshake failure"),
+                http.client.IncompleteRead(b"partial"),
+                http.client.RemoteDisconnected("closed"),
+                # urllib.request.do_open() wraps an OSError raised inside
+                # http.client._send_output -> send() into URLError, so this is
+                # the exact type the reported traceback ends with.
+                urllib.error.URLError(ConnectionResetError(54, "Connection reset")),
+                urllib.error.URLError(TimeoutError("timed out"))):
+        assert isinstance(exc, RETRYABLE), f"not retryable: {type(exc).__name__}"
+
+    # 2c) a BrokenPipeError raised inside send() must be retried, not fatal
+    class _FakeResp:
+        def __init__(self, b):
+            self._b = b
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return self._b
+
+    class _FlakyOpener:
+        """Raises the reported error twice, then succeeds."""
+        def __init__(self):
+            self.n = 0
+        def open(self, req, timeout=None):
+            self.n += 1
+            if self.n < 3:
+                raise BrokenPipeError(32, "Broken pipe")
+            return _FakeResp(b"OK")
+
+    cli2 = Client(pace=0, retries=5, timeout=5, backoff=0.01, cap=0.05)
+    cli2.op = _FlakyOpener()
+    assert cli2.get("http://example.invalid/x") == "OK", "BrokenPipe must be retried"
+    assert cli2.retries_made == 2, f"retries_made={cli2.retries_made}"
+
+    # 2d) faithful reproduction of the reported traceback:
+    #     a peer that accepts and immediately closes makes the failure happen
+    #     inside http.client._send_output -> self.send(msg). The client must
+    #     reconnect and finish, not die with a raw socket traceback.
+    import socket as _sock
+    raw = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    raw.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+    raw.bind(("127.0.0.1", 0))
+    raw.listen(8)
+    raw_port = raw.getsockname()[1]
+    raw_state = {"n": 0}
+
+    def _raw_loop():
+        while True:
+            try:
+                conn, _addr = raw.accept()
+            except OSError:
+                return
+            raw_state["n"] += 1
+            if raw_state["n"] <= 2:            # first two: die on send
+                try:
+                    conn.shutdown(_sock.SHUT_RDWR)
+                except OSError:
+                    pass
+                conn.close()
+                continue
+            try:
+                conn.recv(65536)
+                body = b"RECOVERED"
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                             b"Connection: close\r\n\r\n" % len(body) + body)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    threading.Thread(target=_raw_loop, daemon=True).start()
+
+    cli3 = Client(pace=0, retries=6, timeout=5, backoff=0.01, cap=0.05)
+    got3 = cli3.get("http://127.0.0.1:%d/x" % raw_port)
+    assert got3 == "RECOVERED", f"send-side recovery got {got3!r}"
+    assert cli3.retries_made >= 2, f"send-side retries={cli3.retries_made}"
+    raw.close()
+
+    # 3) Dumper.call() must skip the endpoint, not crash the run
+    with _tf.TemporaryDirectory() as td:
+        a2 = type("A", (), {"out": td, "dry_run": True, "docs_only": True,
+                            "base": root, "pace": 0, "retries": 2})()
+        d2 = Dumper(a2)
+        d2.c = Client(pace=0, retries=2, timeout=5, backoff=0.01, cap=0.02)
+        res = d2.call("/dead", {"tampil": "x"})
+        assert res is None, "call() must return None on transport failure"
+        assert d2.failed == ["/dead"], f"failed list {d2.failed}"
+
+        # 4) manifest() must survive a partial run and stay valid JSON
+        d2.manifest(" (selftest)")
+        mpath = os.path.join(td, "MANIFEST.json")
+        assert json.load(open(mpath, encoding="utf-8"))["failed_endpoints"] == ["/dead"]
+        assert not os.path.exists(mpath + ".part"), "atomic write left no .part"
+
+    srv.shutdown()
+
+    print("SELFTEST OK: tables/links/ids/kv/discovery/dedupe/sha256/sha256_file/"
+          "utf8-csv/transport-retry/transport-error/call-skip/manifest")
 
 
 def main():
@@ -521,7 +765,26 @@ def main():
     if not a.base.startswith("http"):
         sys.exit("--base must be a full URL")
 
-    Dumper(a).run()
+    d = Dumper(a)
+    try:
+        d.run()
+    except TransportError as e:
+        # Safety net: nothing reaches here un-wrapped today, but if it does the
+        # run still exits cleanly with a one-line message and a saved manifest
+        # instead of a raw traceback ending in http.client._send_output.
+        try:
+            if not a.dry_run:
+                d.manifest(" (stopped: transport error)")
+        except Exception:
+            pass
+        sys.exit(f"[error] giving up after retries: {e}")
+    except KeyboardInterrupt:
+        try:
+            if not a.dry_run:
+                d.manifest(" (interrupted)")
+        except Exception:
+            pass
+        sys.exit("\n[error] interrupted — progress saved in MANIFEST.json")
 
 
 if __name__ == "__main__":

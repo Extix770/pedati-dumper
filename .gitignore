@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+pedati-loot/
+out/
+config.sh
+MANIFEST.json
+.dump.lock
